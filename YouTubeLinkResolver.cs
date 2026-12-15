@@ -8,9 +8,9 @@ namespace MusicBeePlugin
     using System.Threading.Tasks;
 
     /// <summary>
-    /// Looks up the YouTube URL attached to a Last.fm track page.
-    /// This follows the same page-data approach used by LastFMRichPresence:
-    /// read the track page and extract its data-youtube-url attribute.
+    /// Reads the YouTube link attached to a Last.fm track page.
+    /// Current Last.fm pages expose it via the header-new-playlink anchor;
+    /// older markup may expose data-youtube-url or data-youtube-id.
     /// </summary>
     internal static class YouTubeLinkResolver
     {
@@ -25,20 +25,35 @@ namespace MusicBeePlugin
 
         private static readonly HttpClient Client = CreateClient();
 
+        private static readonly Regex CurrentPlayLinkRegex = new Regex(
+            @"class=""header-new-playlink""\s+href=""(?<url>[^""]+)""",
+            RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+
+        private static readonly Regex DataYoutubeUrlRegex = new Regex(
+            @"data-youtube-url\s*=\s*(?:""(?<url>[^""]+)""|'(?<url>[^']+)')",
+            RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+
+        private static readonly Regex DataYoutubeIdRegex = new Regex(
+            @"data-youtube-id\s*=\s*(?:""(?<id>[^""]+)""|'(?<id>[^']+)')",
+            RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+
         private static HttpClient CreateClient()
         {
             var handler = new HttpClientHandler
             {
-                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+                AutomaticDecompression = DecompressionMethods.GZip
+                    | DecompressionMethods.Deflate
             };
 
             var client = new HttpClient(handler)
             {
-                Timeout = TimeSpan.FromSeconds(8)
+                Timeout = TimeSpan.FromSeconds(12)
             };
+
             client.DefaultRequestHeaders.UserAgent.ParseAdd(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36 DiscordBee"
-            );
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36");
+            client.DefaultRequestHeaders.Accept.ParseAdd(
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
             return client;
         }
 
@@ -59,10 +74,9 @@ namespace MusicBeePlugin
                 return cached.Url;
             }
 
-            string artistSegment = EscapeLastFmSegment(artist);
-            string trackSegment = EscapeLastFmSegment(trackTitle);
             string trackPageUrl =
-                "https://www.last.fm/music/" + artistSegment + "/_/" + trackSegment;
+                "https://www.last.fm/music/" + EscapeLastFmSegment(artist)
+                + "/_/" + EscapeLastFmSegment(trackTitle);
 
             try
             {
@@ -70,47 +84,89 @@ namespace MusicBeePlugin
                 {
                     if (!response.IsSuccessStatusCode)
                     {
-                        CacheResult(cacheKey, null, TimeSpan.FromMinutes(10));
+                        System.Diagnostics.Debug.WriteLine(
+                            "DiscordBee YouTube lookup: Last.fm returned HTTP " + (int)response.StatusCode);
+                        CacheResult(cacheKey, null, TimeSpan.FromMinutes(2));
                         return null;
                     }
 
                     string html = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                    Match match = Regex.Match(
-                        html,
-                        @"data-youtube-url\s*=\s*(?:""(?<url>[^""]+)""|'(?<url>[^']+)')",
-                        RegexOptions.IgnoreCase
-                    );
+                    string candidate = ExtractCandidateUrl(html);
+                    string youtubeUrl = NormalizeYouTubeUrl(candidate, trackPageUrl);
 
-                    if (!match.Success)
+                    if (youtubeUrl == null)
                     {
-                        CacheResult(cacheKey, null, TimeSpan.FromMinutes(15));
+                        System.Diagnostics.Debug.WriteLine(
+                            "DiscordBee YouTube lookup: no YouTube video link found on " + trackPageUrl);
+                        CacheResult(cacheKey, null, TimeSpan.FromMinutes(2));
                         return null;
                     }
 
-                    string candidate = WebUtility.HtmlDecode(match.Groups["url"].Value);
-                    if (!Uri.TryCreate(candidate, UriKind.Absolute, out Uri youtubeUri)
-                        || !IsYouTubeHost(youtubeUri.Host))
-                    {
-                        CacheResult(cacheKey, null, TimeSpan.FromMinutes(15));
-                        return null;
-                    }
-
-                    string result = youtubeUri.ToString();
-                    CacheResult(cacheKey, result, TimeSpan.FromHours(12));
-                    return result;
+                    CacheResult(cacheKey, youtubeUrl, TimeSpan.FromHours(12));
+                    return youtubeUrl;
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Network errors and Last.fm layout changes should not break DiscordBee.
-                CacheResult(cacheKey, null, TimeSpan.FromMinutes(5));
+                System.Diagnostics.Debug.WriteLine("DiscordBee YouTube lookup failed: " + ex.Message);
+                CacheResult(cacheKey, null, TimeSpan.FromMinutes(2));
                 return null;
             }
         }
 
+        private static string ExtractCandidateUrl(string html)
+        {
+            if (string.IsNullOrEmpty(html))
+            {
+                return null;
+            }
+
+            // Current Last.fm markup (also used by yt-dlp's Last.fm extractor).
+            Match match = CurrentPlayLinkRegex.Match(html);
+            if (match.Success)
+            {
+                return match.Groups["url"].Value;
+            }
+
+            // Backward compatibility with older Last.fm markup.
+            match = DataYoutubeUrlRegex.Match(html);
+            if (match.Success)
+            {
+                return match.Groups["url"].Value;
+            }
+
+            match = DataYoutubeIdRegex.Match(html);
+            if (match.Success)
+            {
+                return "https://www.youtube.com/watch?v=" + match.Groups["id"].Value;
+            }
+
+            return null;
+        }
+
+        private static string NormalizeYouTubeUrl(string candidate, string pageUrl)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                return null;
+            }
+
+            candidate = WebUtility.HtmlDecode(candidate.Trim());
+            if (!Uri.TryCreate(new Uri(pageUrl), candidate, out Uri youtubeUri))
+            {
+                return null;
+            }
+
+            if (!IsYouTubeHost(youtubeUri.Host))
+            {
+                return null;
+            }
+
+            return youtubeUri.ToString();
+        }
+
         private static string EscapeLastFmSegment(string value)
         {
-            // Last.fm commonly represents spaces as '+' in track URL path segments.
             return Uri.EscapeDataString(value).Replace("%20", "+");
         }
 
@@ -118,7 +174,9 @@ namespace MusicBeePlugin
         {
             return host.Equals("youtu.be", StringComparison.OrdinalIgnoreCase)
                 || host.Equals("youtube.com", StringComparison.OrdinalIgnoreCase)
-                || host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase);
+                || host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase)
+                || host.Equals("youtube-nocookie.com", StringComparison.OrdinalIgnoreCase)
+                || host.EndsWith(".youtube-nocookie.com", StringComparison.OrdinalIgnoreCase);
         }
 
         private static void CacheResult(string key, string url, TimeSpan lifetime)
