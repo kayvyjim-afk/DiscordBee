@@ -1,0 +1,60 @@
+name: Build DiscordBee with YouTube button
+
+on:
+  push:
+    branches:
+      - '**'
+    paths:
+      - 'apply_patch.py'
+      - 'YouTubeLinkResolver.cs'
+      - 'DiscordBee.cs'
+      - 'DiscordBee.csproj'
+      - '.github/workflows/build-youtube.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Check out DiscordBee source
+        uses: actions/checkout@v4
+
+      - name: Set up Python for the patch script
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Apply the YouTube integration
+        run: python apply_patch.py
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Restore and build DiscordBee
+        run: msbuild DiscordBee.csproj /restore /p:Configuration=Release /p:Platform=AnyCPU /m /v:minimal
+
+      - name: Package plugin files
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'bin\Release')) {
+            throw 'Build output folder bin\Release was not created.'
+          }
+          $dll = Get-ChildItem -Path 'bin\Release' -Filter 'mb_DiscordBee.dll' -Recurse | Select-Object -First 1
+          if ($null -eq $dll) {
+            Get-ChildItem -Path 'bin\Release' -Recurse | Format-Table FullName
+            throw 'Build completed without finding mb_DiscordBee.dll.'
+          }
+          New-Item -ItemType Directory -Force -Path 'package' | Out-Null
+          Copy-Item -Path 'bin\Release\*' -Destination 'package' -Recurse -Force
+          Compress-Archive -Path 'package\*' -DestinationPath 'DiscordBee-YouTube.zip' -Force
+
+      - name: Upload installable plugin package
+        uses: actions/upload-artifact@v4
+        with:
+          name: DiscordBee-YouTube-Release
+          path: DiscordBee-YouTube.zip
+          if-no-files-found: error
+          retention-days: 14
